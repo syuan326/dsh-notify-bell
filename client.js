@@ -84,6 +84,32 @@ window.__ModuleLoader__.load({
   animation: dsh-nb-clapper-swing 2.2s ease-in-out infinite;
 }
 
+.dsh-nb-trigger.ringing::before,
+.dsh-nb-trigger.ringing::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: 999px;
+  border: 1.5px solid rgba(234, 88, 12, 0.55);
+  pointer-events: none;
+  animation: dsh-nb-ripple 2.2s ease-out infinite;
+}
+
+.dsh-nb-trigger.ringing::after {
+  animation-delay: 1.1s;
+}
+
+@keyframes dsh-nb-ripple {
+  0% {
+    transform: scale(1);
+    opacity: 0.75;
+  }
+  100% {
+    transform: scale(2.4);
+    opacity: 0;
+  }
+}
+
 @keyframes dsh-nb-ring {
   0%, 58%, 100% { transform: rotate(0deg); }
   64% { transform: rotate(17deg); }
@@ -105,7 +131,9 @@ window.__ModuleLoader__.load({
 
 @media (prefers-reduced-motion: reduce) {
   .dsh-nb-trigger.ringing .dsh-nb-bell-svg,
-  .dsh-nb-trigger.ringing .dsh-nb-clapper {
+  .dsh-nb-trigger.ringing .dsh-nb-clapper,
+  .dsh-nb-trigger.ringing::before,
+  .dsh-nb-trigger.ringing::after {
     animation: none;
   }
 }
