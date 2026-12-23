@@ -1,0 +1,10 @@
+# DeepSeek Harness bundle patch for dsh-notify-bell
+# 顶部通知铃铛插件：无未读时静态图标，有到期未读通知时动态摇动，支持点开列表已读/延后与 Agent 推送
+- insert:
+    - id: notify-bell
+      name: dsh-notify-bell
+      config:
+        maxItems: 200
+        retentionDays: 30
+        notifyOnJobSettled: true
+        notifyOnlyJobFailure: false

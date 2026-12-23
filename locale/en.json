@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Notification bell",
+    "description": "Adds a compact notification bell icon to the top-right header bar. Stays static when clear and switches to an animated ringing bell with badge when unread notifications arrive; supports mark-read, snooze/delay, quick reminders, and Agent tools."
+  }
+}
