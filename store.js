@@ -5,6 +5,34 @@ import path from 'node:path'
 
 const DAY_MS = 86_400_000
 const VALID_LEVELS = new Set(['info', 'success', 'warn', 'error'])
+const MAX_KEY_LENGTH = 160
+
+function normalizeKey(value) {
+  if (value === undefined || value === null) return ''
+  const key = String(value).trim()
+  if (!key) return ''
+  if (key.length > MAX_KEY_LENGTH) throw new Error(`通知去重 key 不能超过 ${MAX_KEY_LENGTH} 个字符`)
+  return key
+}
+
+function resolveLevel(value, fallback = 'info') {
+  if (value === undefined || value === null || value === '') return fallback
+  const level = String(value).trim().toLowerCase()
+  return VALID_LEVELS.has(level) ? level : 'info'
+}
+
+function resolveDeliverAt(input, now, fallback) {
+  const fallbackAt = Number.isFinite(Number(fallback)) ? Number(fallback) : now
+  if (input.deliverAt !== undefined && input.deliverAt !== null && input.deliverAt !== '') {
+    const parsed = typeof input.deliverAt === 'number' ? input.deliverAt : Date.parse(String(input.deliverAt))
+    if (Number.isFinite(parsed)) return parsed
+  }
+  if (input.delayMinutes !== undefined && input.delayMinutes !== null && input.delayMinutes !== '') {
+    const minutes = Number(input.delayMinutes)
+    if (Number.isFinite(minutes) && minutes > 0) return now + Math.round(minutes * 60_000)
+  }
+  return fallbackAt
+}
 
 export function resolveDshHome(config = {}) {
   return path.resolve(config?.dshHome || process.env.DSH_HOME || path.join(os.homedir(), '.dsh'))
@@ -88,16 +116,9 @@ export class NotificationStore {
     const title = String(input.title || '').trim()
     if (!title) throw new Error('通知标题 title 不能为空')
 
-    const levelRaw = String(input.level || 'info').trim().toLowerCase()
-    const level = VALID_LEVELS.has(levelRaw) ? levelRaw : 'info'
-    const delayMinutes = Number(input.delayMinutes)
-    let deliverAt = now
-    if (input.deliverAt !== undefined && input.deliverAt !== null && input.deliverAt !== '') {
-      const parsed = typeof input.deliverAt === 'number' ? input.deliverAt : Date.parse(String(input.deliverAt))
-      if (Number.isFinite(parsed)) deliverAt = parsed
-    } else if (Number.isFinite(delayMinutes) && delayMinutes > 0) {
-      deliverAt = now + Math.round(delayMinutes * 60_000)
-    }
+    const level = resolveLevel(input.level)
+    const deliverAt = resolveDeliverAt(input, now, now)
+    const key = normalizeKey(input.key)
 
     const item = {
       id: `ntf_${crypto.randomUUID().slice(0, 12)}`,
@@ -106,6 +127,7 @@ export class NotificationStore {
       level,
       source: String(input.source || 'agent').trim().slice(0, 64),
       sessionId: input.sessionId ? String(input.sessionId).trim().slice(0, 120) : '',
+      ...(key ? { key } : {}),
       createdAt: now,
       deliverAt,
       snoozedUntil: deliverAt > now ? deliverAt : null,
@@ -115,6 +137,49 @@ export class NotificationStore {
     this.items.unshift(item)
     await this.persist(now)
     return this.decorate(item, now)
+  }
+
+  /**
+   * Insert or update by caller-provided `key`.
+   * - Same deliverAt: preserve read/snooze state and the original notification id.
+   * - Changed deliverAt: re-arm by clearing read/snooze state.
+   * - No key: behaves like push().
+   */
+  async upsert(input = {}, now = Date.now()) {
+    const key = normalizeKey(input.key)
+    if (!key) return this.push(input, now)
+    await this.ensureLoaded()
+    const existing = this.items.find((x) => x.key === key)
+    if (!existing) return this.push({ ...input, key }, now)
+
+    const title = String(input.title ?? existing.title ?? '').trim()
+    if (!title) throw new Error('通知标题 title 不能为空')
+
+    const deliverAt = resolveDeliverAt(input, now, existing.deliverAt)
+    const next = {
+      title: title.slice(0, 160),
+      body: input.body !== undefined ? String(input.body || '').trim().slice(0, 2000) : existing.body,
+      level: resolveLevel(input.level, existing.level),
+      source: input.source !== undefined ? String(input.source || 'agent').trim().slice(0, 64) : existing.source,
+      sessionId: input.sessionId !== undefined ? String(input.sessionId || '').trim().slice(0, 120) : existing.sessionId,
+      deliverAt,
+    }
+
+    const deliverChanged = next.deliverAt !== existing.deliverAt
+    let changed = deliverChanged
+    for (const field of ['title', 'body', 'level', 'source', 'sessionId']) {
+      if (existing[field] !== next[field]) {
+        existing[field] = next[field]
+        changed = true
+      }
+    }
+    if (deliverChanged) {
+      existing.deliverAt = next.deliverAt
+      existing.snoozedUntil = existing.deliverAt > now ? existing.deliverAt : null
+      existing.readAt = null
+    }
+    if (changed) await this.persist(now)
+    return this.decorate(existing, now)
   }
 
   decorate(item, now = Date.now()) {
@@ -223,6 +288,26 @@ export class NotificationStore {
     const [removed] = this.items.splice(idx, 1)
     await this.persist(now)
     return removed
+  }
+
+  /**
+   * Remove notifications carrying a stable key. With onlyPending, delivered or
+   * already-read notifications are kept; only not-yet-due (snoozed) items go.
+   */
+  async removeByKey(key, opts = {}, now = Date.now()) {
+    await this.ensureLoaded()
+    const normalized = normalizeKey(key)
+    if (!normalized) return { removedCount: 0 }
+    const onlyPending = Boolean(opts?.onlyPending)
+    const before = this.items.length
+    this.items = this.items.filter((item) => {
+      if (item.key !== normalized) return true
+      if (onlyPending && computeNotificationStatus(item, now) !== 'snoozed') return true
+      return false
+    })
+    const removedCount = before - this.items.length
+    if (removedCount > 0) await this.persist(now)
+    return { removedCount }
   }
 
   async clearRead(now = Date.now()) {

@@ -60,6 +60,22 @@ export function apply(ctx, rawConfig = {}) {
   const log = ctx.logger?.(name) ?? console
   const store = new NotificationStore(config)
 
+  // 暴露给其他 DSH 插件（例如个人空间日程/待办提醒）的主机服务。
+  if (typeof ctx.provide === 'function') {
+    const service = {
+      push: (input) => store.push(input),
+      upsert: (input) => store.upsert(input),
+      removeByKey: (key, options) => store.removeByKey(key, options),
+      snapshot: () => store.snapshot(),
+      markRead: (id, read) => store.markRead(id, read),
+      markAllRead: () => store.markAllRead(),
+      snooze: (id, options) => store.snooze(id, options),
+      remove: (id) => store.remove(id),
+      clearRead: () => store.clearRead(),
+    }
+    ctx.effect?.(() => ctx.provide('notifyBell', service))
+  }
+
   // 可选监听后台作业完成事件，自动推送铃铛通知
   if (config.notifyOnJobSettled && typeof ctx.on === 'function') {
     try {
@@ -122,6 +138,10 @@ export function apply(ctx, rawConfig = {}) {
           type: 'string',
           description: '可选关联会话 ID。',
         },
+        key: {
+          type: 'string',
+          description: '可选，稳定去重键：同一 key 再次推送会更新原通知（保留已读/延后状态）而不新增。',
+        },
         delayMinutes: {
           type: 'number',
           description: '可选，延迟多少分钟后才弹出提醒（期间处于已延后状态，到点自动摇铃）。',
@@ -136,15 +156,17 @@ export function apply(ctx, rawConfig = {}) {
         render: (_args, value) => [{ type: 'text', text: value }],
       },
       async execute(args) {
-        const item = await store.push({
+        const input = {
           title: args?.title,
           body: args?.body,
           level: args?.level,
           source: args?.source || 'agent',
           sessionId: args?.sessionId,
+          key: args?.key,
           delayMinutes: args?.delayMinutes,
           deliverAt: args?.deliverAt,
-        })
+        }
+        const item = args?.key ? await store.upsert(input) : await store.push(input)
         const statusHint =
           item.status === 'snoozed'
             ? `已排期，将于 ${new Date(item.wakeAt).toLocaleString()} 摇铃提醒`
@@ -268,15 +290,17 @@ export function apply(ctx, rawConfig = {}) {
 
             if (req.method === 'POST' && pathname === '/api/dsh-notify-bell/push') {
               const body = await readJsonBody(req)
-              const item = await store.push({
+              const input = {
                 title: body?.title,
                 body: body?.body,
                 level: body?.level,
                 source: body?.source || 'manual',
                 sessionId: body?.sessionId,
+                key: body?.key,
                 delayMinutes: body?.delayMinutes,
                 deliverAt: body?.deliverAt,
-              })
+              }
+              const item = body?.key ? await store.upsert(input) : await store.push(input)
               sendJson(res, 200, { ok: true, data: { item, snapshot: await store.snapshot() } })
               return
             }

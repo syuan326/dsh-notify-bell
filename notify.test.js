@@ -52,3 +52,55 @@ test('dsh-notify-bell: push, unread/snooze/wake lifecycle, mark read & persisten
 
   await fs.rm(root, { recursive: true, force: true })
 })
+
+test('dsh-notify-bell: keyed upsert keeps state and removeByKey only drops pending items', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dsh-notify-key-'))
+  const config = buildNotifyConfig({ dshHome: root })
+  const store = new NotificationStore(config)
+  const t0 = 1_760_000_000_000
+
+  // Create a future keyed reminder.
+  const first = await store.upsert(
+    { key: 'workspace:planner:personal:t1:0', title: '待办提醒：交报告', deliverAt: t0 + 60_000 },
+    t0,
+  )
+  assert.equal(first.key, 'workspace:planner:personal:t1:0')
+  assert.equal(first.status, 'snoozed')
+  const id = first.id
+
+  // Updating same key and same deliverAt preserves id and read state.
+  await store.markRead(id, true, t0)
+  const updated = await store.upsert(
+    { key: 'workspace:planner:personal:t1:0', title: '待办提醒：交最终报告', deliverAt: t0 + 60_000 },
+    t0 + 1_000,
+  )
+  assert.equal(updated.id, id)
+  assert.equal(updated.title, '待办提醒：交最终报告')
+  assert.equal(updated.status, 'read')
+
+  // Changing deliverAt re-arms the reminder.
+  const rearmed = await store.upsert(
+    { key: 'workspace:planner:personal:t1:0', title: '待办提醒：交最终报告', deliverAt: t0 + 120_000 },
+    t0 + 2_000,
+  )
+  assert.equal(rearmed.id, id)
+  assert.equal(rearmed.status, 'snoozed')
+  assert.equal(rearmed.wakeAt, t0 + 120_000)
+
+  // removeByKey with onlyPending removes only snoozed items.
+  const delivered = await store.push({ key: 'workspace:planner:personal:t2:0', title: '已到期提醒' }, t0)
+  assert.equal(delivered.status, 'unread')
+  const removed = await store.removeByKey('workspace:planner:personal:t1:0', { onlyPending: true }, t0 + 3_000)
+  assert.equal(removed.removedCount, 1)
+  let snap = await store.snapshot(t0 + 3_000)
+  assert.ok(!snap.items.some((item) => item.key === 'workspace:planner:personal:t1:0'))
+  assert.ok(snap.items.some((item) => item.id === delivered.id))
+
+  // Default removeByKey drops every matching keyed item.
+  const removedAll = await store.removeByKey('workspace:planner:personal:t2:0', {}, t0 + 4_000)
+  assert.equal(removedAll.removedCount, 1)
+  snap = await store.snapshot(t0 + 4_000)
+  assert.equal(snap.totalCount, 0)
+
+  await fs.rm(root, { recursive: true, force: true })
+})
