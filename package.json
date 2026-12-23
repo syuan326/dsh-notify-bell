@@ -1,6 +1,6 @@
 {
   "name": "dsh-notify-bell",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "DeepSeek Harness notification center plugin: places an animated ringing bell icon in the top-right header bar with unread badge, dropdown notification list, mark-read, snooze (delay), and Agent tools.",
   "type": "module",
   "main": "index.js",

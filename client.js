@@ -105,7 +105,7 @@ window.__ModuleLoader__.load({
     opacity: 0.75;
   }
   100% {
-    transform: scale(4.5);
+    transform: scale(11.25);
     opacity: 0;
   }
 }
