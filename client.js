@@ -6,39 +6,19 @@ window.__ModuleLoader__.load({
 
     const React = require('react')
     const h = React.createElement
-    const { useState, useEffect, useCallback, useMemo } = React
+    const { useState, useEffect, useCallback, useMemo, useSyncExternalStore } = React
 
     const PLUGIN_ID = 'dsh-notify-bell'
     const STYLE_ID = 'dsh-notify-bell-styles'
-    const HOST_ATTR = 'data-dsh-notify-bell-host'
     const API_BASE = '/api/dsh-notify-bell'
 
     const CSS_TEXT = `
-.dsh-nb-host {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  margin-right: 4px;
-  flex: 0 0 auto;
-}
-
-.dsh-nb-host.floating {
-  position: fixed;
-  top: 10px;
-  right: 16px;
-  z-index: 9400;
-  margin-right: 0;
-  background: var(--dsw-alias-bg-elevated, rgba(255, 255, 255, 0.92));
-  border: 1px solid var(--dsw-alias-border-subtle, rgba(127, 127, 127, 0.22));
-  border-radius: 10px;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1);
-}
-
 .dsh-nb-trigger {
   position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: none;
   width: 30px;
   height: 30px;
   padding: 0;
@@ -473,6 +453,20 @@ window.__ModuleLoader__.load({
   color: var(--nb-danger);
   font-size: 12px;
 }
+
+@media (max-width: 480px) {
+  .dsh-nb-popover {
+    right: 12px;
+    box-sizing: border-box;
+    max-height: calc(100dvh - 62px - env(safe-area-inset-bottom, 0px));
+    overflow-y: auto;
+  }
+  .dsh-nb-header, .dsh-nb-tabs, .dsh-nb-head-actions { flex-wrap: wrap; }
+  .dsh-nb-body { flex: none; overflow: visible; }
+  .dsh-nb-btn, .dsh-nb-tab { min-height: 32px; }
+  .dsh-nb-btn.icon-only { width: 32px; }
+  .dsh-nb-input, .dsh-nb-textarea, .dsh-nb-select { font-size: 16px; min-width: 0; }
+}
 `
 
     function ensureStyles() {
@@ -526,35 +520,39 @@ window.__ModuleLoader__.load({
       items: [],
     }
     let popoverOpen = false
-    let fetchInFlight = null
-    let wakeTimer = null
     const listeners = new Set()
 
+    const getUnread = () => sharedSnap.unreadCount
+    const getSnoozed = () => sharedSnap.snoozedCount
+    const getOpen = () => popoverOpen
+    let panelSnap = null
+    const getPanel = () => panelSnap
+
     function notifyAll() {
-      for (const fn of listeners) {
-        try {
-          fn({ snap: sharedSnap, open: popoverOpen })
-        } catch {}
-      }
+      panelSnap = popoverOpen ? sharedSnap : null
+      for (const fn of listeners) fn()
     }
 
     function subscribe(fn) {
       listeners.add(fn)
-      fn({ snap: sharedSnap, open: popoverOpen })
       return () => listeners.delete(fn)
     }
 
-    function scheduleNextWake() {
-      if (wakeTimer) {
-        clearTimeout(wakeTimer)
-        wakeTimer = null
+    // 关闭时只比较角标，不遍历列表。打开时忽略每次都变化的服务端 now，按分钟刷新相对时间。
+    const itemFields = ['id', 'status', 'level', 'title', 'body', 'source', 'wakeAt', 'createdAt']
+    function publishSnapshot(next) {
+      const prev = sharedSnap
+      sharedSnap = next // 即使内容相同也更新引用，防止写入前发起的 GET 覆盖写入结果。
+      const countsChanged = prev.unreadCount !== next.unreadCount || prev.snoozedCount !== next.snoozedCount
+      if (!popoverOpen) {
+        if (countsChanged) notifyAll()
+        return
       }
-      const next = Number(sharedSnap?.nextWakeAt || 0)
-      if (!next) return
-      const delay = Math.max(1000, Math.min(60_000, next - Date.now() + 400))
-      wakeTimer = setTimeout(() => {
-        refreshNotifications().catch(() => {})
-      }, delay)
+      if (countsChanged || prev.readCount !== next.readCount || prev.items.length !== next.items.length ||
+          Math.floor(prev.now / 60000) !== Math.floor(next.now / 60000) ||
+          next.items.some((item, i) => itemFields.some(key => item[key] !== prev.items[i][key]))) {
+        notifyAll()
+      }
     }
 
     function setPopoverOpen(next) {
@@ -566,21 +564,91 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // 每个插件只维护一条请求链，槽位切换不重建轮询。
+    let polling = false
+    let timer = null
+    let pending = null
+    let failures = 0
+
+    function canPoll() {
+      return polling && !document.hidden && navigator.onLine !== false
+    }
+
+    function schedulePoll() {
+      if (pending) return
+      clearTimeout(timer)
+      if (!canPoll()) return
+      const interval = 5_000
+      const wake = Number(sharedSnap?.nextWakeAt)
+      const delay = failures ? Math.min(120_000, interval * 2 ** failures)
+        : wake ? Math.min(interval, Math.max(1_000, wake - Date.now() + 400)) : interval
+      timer = setTimeout(() => refreshNotifications().catch(() => {}), delay)
+    }
+
+    function startPolling() {
+      polling = true
+      failures = 0
+      let lastResume = -Infinity
+      function resume() {
+        if (!canPoll()) {
+          lastResume = -Infinity
+          pending?.controller.abort()
+          pending = null
+          schedulePoll()
+          return
+        }
+        const now = performance.now()
+        if (now - lastResume < 500) return
+        lastResume = now
+        refreshNotifications().catch(() => {})
+      }
+      window.addEventListener('focus', resume)
+      window.addEventListener('online', resume)
+      window.addEventListener('offline', resume)
+      document.addEventListener('visibilitychange', resume)
+      resume()
+      return () => {
+        polling = false
+        clearTimeout(timer)
+        pending?.controller.abort()
+        pending = null
+        window.removeEventListener('focus', resume)
+        window.removeEventListener('online', resume)
+        window.removeEventListener('offline', resume)
+        document.removeEventListener('visibilitychange', resume)
+      }
+    }
+
     async function refreshNotifications() {
-      if (fetchInFlight) return fetchInFlight
-      fetchInFlight = fetch(`${API_BASE}/list`, { credentials: 'same-origin' })
+      if (pending) return pending.promise
+      if (!canPoll()) return sharedSnap
+      clearTimeout(timer)
+      const controller = new AbortController()
+      const before = sharedSnap
+      const request = { controller }
+      pending = request
+      timer = setTimeout(() => controller.abort(), 15_000)
+      request.promise = fetch(`${API_BASE}/list`, { credentials: 'same-origin', signal: controller.signal })
         .then(async (resp) => {
           const json = await resp.json().catch(() => null)
           if (!resp.ok || !json?.ok) throw new Error(json?.error || `HTTP ${resp.status}`)
-          sharedSnap = json.data
-          scheduleNextWake()
-          notifyAll()
+          if (pending !== request) return sharedSnap
+          failures = 0
+          // 请求期间写操作已返回更新的快照时，忽略旧 GET。
+          if (before !== sharedSnap) return sharedSnap
+          publishSnapshot(json.data)
           return json.data
         })
-        .finally(() => {
-          fetchInFlight = null
+        .catch((err) => {
+          if (pending === request) failures = Math.min(6, failures + 1)
+          throw err
         })
-      return fetchInFlight
+        .finally(() => {
+          if (pending !== request) return
+          pending = null
+          schedulePoll()
+        })
+      return request.promise
     }
 
     async function postNotifyApi(endpoint, payload = {}) {
@@ -593,205 +661,15 @@ window.__ModuleLoader__.load({
       const json = await resp.json().catch(() => null)
       if (!resp.ok || !json?.ok) throw new Error(json?.error || `HTTP ${resp.status}`)
       if (json.data?.snapshot) {
-        sharedSnap = json.data.snapshot
-        scheduleNextWake()
-        notifyAll()
+        publishSnapshot(json.data.snapshot)
+        schedulePoll()
       }
       return json.data
     }
 
-    /**
-     * 定位主界面顶部栏右上角操作按钮组（截图红框位置：右侧列表/更多/分栏图标组左侧）
-     */
-    function findTopRightHeaderAnchor() {
-      if (typeof document === 'undefined' || !document.body) return null
-      const vw = window.innerWidth || 1280
-      const minLeft = Math.max(240, vw * 0.45)
-
-      const candidates = [...document.querySelectorAll('button')].filter((btn) => {
-        if (btn.closest(`[${HOST_ATTR}="1"]`) || btn.closest('.dsh-nb-backdrop')) return false
-        if (btn.closest('[data-sidebar-scrollport]')) return false
-        const rect = btn.getBoundingClientRect()
-        if (rect.width < 18 || rect.width > 52 || rect.height < 18 || rect.height > 52) return false
-        if (rect.top < 0 || rect.top > 60 || rect.bottom > 74) return false
-        if (rect.left < minLeft) return false
-        return true
-      })
-
-      if (candidates.length === 0) return null
-
-      // 找到包含最多顶栏右上角图标按钮且最贴近右边缘的父容器
-      const groups = new Map()
-      for (const btn of candidates) {
-        const parent = btn.parentElement
-        if (!parent || parent === document.body) continue
-        const pRect = parent.getBoundingClientRect()
-        if (pRect.height > 68 || pRect.top > 60) continue
-        if (!groups.has(parent)) groups.set(parent, [])
-        groups.get(parent).push(btn)
-      }
-
-      let best = null
-      let bestScore = -1
-      for (const [parent, btns] of groups.entries()) {
-        btns.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left)
-        const rightmost = btns[btns.length - 1].getBoundingClientRect().right
-        const distFromRight = Math.max(0, vw - rightmost)
-        // 优先选择含 >=2 个按钮且最贴近右上角的容器
-        const score = (btns.length >= 2 ? 1000 : 100) + btns.length * 20 - distFromRight
-        if (score > bestScore) {
-          bestScore = score
-          best = { parent, beforeNode: btns[0] }
-        }
-      }
-      return best
-    }
-
-    function createBellSvgElement() {
-      const NS = 'http://www.w3.org/2000/svg'
-      const svg = document.createElementNS(NS, 'svg')
-      svg.setAttribute('class', 'dsh-nb-bell-svg')
-      svg.setAttribute('width', '16')
-      svg.setAttribute('height', '16')
-      svg.setAttribute('viewBox', '0 0 24 24')
-      svg.setAttribute('fill', 'none')
-      svg.setAttribute('stroke', 'currentColor')
-      svg.setAttribute('stroke-width', '2')
-      svg.setAttribute('stroke-linecap', 'round')
-      svg.setAttribute('stroke-linejoin', 'round')
-      svg.setAttribute('aria-hidden', 'true')
-
-      const body = document.createElementNS(NS, 'path')
-      body.setAttribute('d', 'M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9')
-      svg.appendChild(body)
-
-      const clapper = document.createElementNS(NS, 'path')
-      clapper.setAttribute('class', 'dsh-nb-clapper')
-      clapper.setAttribute('d', 'M10.3 21a1.94 1.94 0 0 0 3.4 0')
-      svg.appendChild(clapper)
-
-      return svg
-    }
-
-    function createTopRightBellAnchor() {
-      if (typeof document === 'undefined') return () => {}
-
-      let hostEl = null
-      let btnEl = null
-      let badgeEl = null
-      let observer = null
-      let rafId = null
-      let pollTimer = null
-
-      function ensureHostElements() {
-        if (hostEl) return hostEl
-        hostEl = document.createElement('span')
-        hostEl.setAttribute(HOST_ATTR, '1')
-        hostEl.className = 'dsh-nb-host'
-
-        btnEl = document.createElement('button')
-        btnEl.type = 'button'
-        btnEl.className = 'dsh-nb-trigger'
-        btnEl.setAttribute('aria-label', '通知中心')
-        btnEl.appendChild(createBellSvgElement())
-
-        badgeEl = document.createElement('span')
-        badgeEl.className = 'dsh-nb-badge'
-        badgeEl.style.display = 'none'
-        btnEl.appendChild(badgeEl)
-
-        btnEl.addEventListener('click', (e) => {
-          e.preventDefault()
-          e.stopPropagation()
-          setPopoverOpen(!popoverOpen)
-        })
-
-        hostEl.appendChild(btnEl)
-        return hostEl
-      }
-
-      function updateBellVisual() {
-        if (!btnEl || !badgeEl) return
-        const unread = Number(sharedSnap?.unreadCount) || 0
-        const snoozed = Number(sharedSnap?.snoozedCount) || 0
-        if (unread > 0) {
-          btnEl.classList.add('ringing')
-          badgeEl.textContent = unread > 99 ? '99+' : String(unread)
-          badgeEl.style.display = 'block'
-          btnEl.title = `通知中心（${unread} 条未读${snoozed > 0 ? `，${snoozed} 条已延后` : ''}）`
-        } else {
-          btnEl.classList.remove('ringing')
-          badgeEl.style.display = 'none'
-          btnEl.title = snoozed > 0 ? `通知中心（${snoozed} 条已延后待提醒）` : '通知中心（暂无未读）'
-        }
-      }
-
-      function syncMount() {
-        const el = ensureHostElements()
-        const anchor = findTopRightHeaderAnchor()
-        if (anchor && anchor.parent && anchor.beforeNode) {
-          el.classList.remove('floating')
-          if (el.parentElement !== anchor.parent || el.nextSibling !== anchor.beforeNode) {
-            anchor.parent.insertBefore(el, anchor.beforeNode)
-          }
-        } else if (document.body) {
-          el.classList.add('floating')
-          if (el.parentElement !== document.body) {
-            document.body.appendChild(el)
-          }
-        }
-        updateBellVisual()
-      }
-
-      function scheduleSync() {
-        if (rafId != null) return
-        rafId = requestAnimationFrame(() => {
-          rafId = null
-          syncMount()
-        })
-      }
-
-      const unsubscribe = subscribe(() => {
-        updateBellVisual()
-        if (!hostEl || !hostEl.isConnected) scheduleSync()
-      })
-
-      observer = new MutationObserver(() => {
-        if (!hostEl || !hostEl.isConnected || hostEl.classList.contains('floating')) {
-          scheduleSync()
-        }
-      })
-      if (document.body) {
-        observer.observe(document.body, { childList: true, subtree: true })
-      }
-
-      const onFocus = () => {
-        refreshNotifications().catch(() => {})
-        scheduleSync()
-      }
-      window.addEventListener('focus', onFocus)
-      window.addEventListener('resize', scheduleSync)
-
-      syncMount()
-      refreshNotifications().catch(() => {})
-      pollTimer = setInterval(() => {
-        refreshNotifications().catch(() => {})
-      }, 20_000)
-
-      return () => {
-        unsubscribe()
-        if (observer) observer.disconnect()
-        if (rafId != null) cancelAnimationFrame(rafId)
-        if (pollTimer) clearInterval(pollTimer)
-        if (wakeTimer) clearTimeout(wakeTimer)
-        window.removeEventListener('focus', onFocus)
-        window.removeEventListener('resize', scheduleSync)
-        if (hostEl && hostEl.isConnected) hostEl.remove()
-      }
-    }
-
     function NotificationPopoverOverlay() {
-      const [state, setState] = useState(() => ({ snap: sharedSnap, open: popoverOpen }))
+      const snap = useSyncExternalStore(subscribe, getPanel)
+      const open = snap !== null
       const [tab, setTab] = useState('unread')
       const [snoozeTargetId, setSnoozeTargetId] = useState('')
       const [showComposer, setShowComposer] = useState(false)
@@ -802,10 +680,8 @@ window.__ModuleLoader__.load({
       const [busyId, setBusyId] = useState('')
       const [errorMsg, setErrorMsg] = useState('')
 
-      useEffect(() => subscribe(setState), [])
-
       useEffect(() => {
-        if (!state.open) {
+        if (!open) {
           setSnoozeTargetId('')
           setErrorMsg('')
           return
@@ -818,10 +694,9 @@ window.__ModuleLoader__.load({
         }
         window.addEventListener('keydown', onKey)
         return () => window.removeEventListener('keydown', onKey)
-      }, [state.open])
+      }, [open])
 
-      const snap = state.snap || {}
-      const items = snap.items || []
+      const items = snap?.items || []
 
       const visibleItems = useMemo(() => {
         if (tab === 'all') return items
@@ -859,7 +734,7 @@ window.__ModuleLoader__.load({
         })
       }, [draftTitle, draftBody, draftLevel, draftDelay, runAction])
 
-      if (!state.open) return null
+      if (!open) return null
 
       return h(
         'div',
@@ -1173,34 +1048,9 @@ window.__ModuleLoader__.load({
      * 挂载、重渲染与卸载由 DSH 的槽位渲染器负责，不再靠扫描 DOM 猜测顶栏位置。
      */
     function BellTrigger() {
-      const [state, setState] = useState(() => ({ snap: sharedSnap, open: popoverOpen }))
-
-      useEffect(() => {
-        const unsubscribe = subscribe((next) => setState(next))
-        refreshNotifications().catch(() => {})
-        const timer = setInterval(() => {
-          refreshNotifications().catch(() => {})
-        }, 5_000)
-        const onFocus = () => {
-          refreshNotifications().catch(() => {})
-        }
-        const onVisibility = () => {
-          if (document.visibilityState === 'visible') {
-            refreshNotifications().catch(() => {})
-          }
-        }
-        window.addEventListener('focus', onFocus)
-        document.addEventListener('visibilitychange', onVisibility)
-        return () => {
-          unsubscribe()
-          clearInterval(timer)
-          window.removeEventListener('focus', onFocus)
-          document.removeEventListener('visibilitychange', onVisibility)
-        }
-      }, [])
-
-      const unread = Number(state.snap?.unreadCount) || 0
-      const snoozed = Number(state.snap?.snoozedCount) || 0
+      const unread = useSyncExternalStore(subscribe, getUnread)
+      const snoozed = useSyncExternalStore(subscribe, getSnoozed)
+      const open = useSyncExternalStore(subscribe, getOpen)
       const title =
         unread > 0
           ? `通知中心（${unread} 条未读${snoozed > 0 ? `，${snoozed} 条已延后` : ''}）`
@@ -1214,11 +1064,13 @@ window.__ModuleLoader__.load({
           type: 'button',
           className: `dsh-nb-trigger${unread > 0 ? ' ringing' : ''}`,
           'aria-label': '通知中心',
+          'aria-expanded': open,
+          'aria-haspopup': 'dialog',
           title,
           onClick: (e) => {
             e.preventDefault()
             e.stopPropagation()
-            setPopoverOpen(!state.open)
+            setPopoverOpen(!open)
           },
         },
         h(BellIcon),
@@ -1231,11 +1083,8 @@ window.__ModuleLoader__.load({
     exports.name = PLUGIN_ID
     exports.inject = ['slots']
     exports.apply = function apply(ctx) {
-      const disposeStyles = ensureStyles()
-
-      ctx.effect(() => () => {
-        disposeStyles()
-      })
+      ctx.effect(startPolling)
+      ctx.effect(ensureStyles)
 
       ctx.slots.inject('shell.overlay', () =>
         ctx.slots.register(
